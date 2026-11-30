@@ -30,3 +30,19 @@ jobs:
 
       - name: Build
         run: go build -v ./cmd/github-mcp-server
+
+  build-wasi:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      # syscall.EBADFD (used by afero via viper) only exists for wasip1 since Go 1.24.
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build for WASI
+        run: GOOS=wasip1 GOARCH=wasm go build -v -o /dev/null ./cmd/github-mcp-server
