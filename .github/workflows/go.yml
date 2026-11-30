@@ -30,3 +30,7 @@ jobs:
 
       - name: Build
         run: go build -v ./cmd/github-mcp-server
+
+      - name: Build for WASI
+        if: runner.os == 'Linux'
+        run: GOOS=wasip1 GOARCH=wasm go build -v -o /dev/null ./cmd/github-mcp-server
