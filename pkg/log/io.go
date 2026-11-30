@@ -1,6 +1,7 @@
 package log
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 )
@@ -29,7 +30,7 @@ func (l *IOLogger) Read(p []byte) (n int, err error) {
 	}
 	n, err = l.reader.Read(p)
 	if n > 0 {
-		l.logger.Info("[stdin]: received bytes", "count", n, "data", string(p[:n]))
+		l.logger.Info(fmt.Sprintf("[stdin]: received %d bytes: %s", n, string(p[:n])))
 	}
 	return n, err
 }
@@ -39,6 +40,6 @@ func (l *IOLogger) Write(p []byte) (n int, err error) {
 	if l.writer == nil {
 		return 0, io.ErrClosedPipe
 	}
-	l.logger.Info("[stdout]: sending bytes", "count", len(p), "data", string(p))
+	l.logger.Info(fmt.Sprintf("[stdout]: sending %d bytes: %s", len(p), string(p)))
 	return l.writer.Write(p)
 }

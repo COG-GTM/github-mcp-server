@@ -29,7 +29,7 @@ func TestLoggedReadWriter(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, len(inputData), n)
 		assert.Equal(t, inputData, string(buf[:n]))
-		assert.Contains(t, logBuffer.String(), "[stdin]")
+		assert.Contains(t, logBuffer.String(), "[stdin]: received 15 bytes: ")
 		assert.Contains(t, logBuffer.String(), inputData)
 	})
 
@@ -51,7 +51,7 @@ func TestLoggedReadWriter(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, len(outputData), n)
 		assert.Equal(t, outputData, writeBuffer.String())
-		assert.Contains(t, logBuffer.String(), "[stdout]")
+		assert.Contains(t, logBuffer.String(), "[stdout]: sending 16 bytes: ")
 		assert.Contains(t, logBuffer.String(), outputData)
 	})
 }
