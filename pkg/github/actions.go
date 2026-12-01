@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	ghErrors "github.com/github/github-mcp-server/pkg/errors"
 	"github.com/github/github-mcp-server/pkg/translations"
@@ -650,6 +651,9 @@ func GetJobLogs(getClient GetClientFn, t translations.TranslationHelperFunc) (to
 		}
 }
 
+// maxConcurrentJobLogFetches bounds parallel log requests for failed_only mode
+const maxConcurrentJobLogFetches = 5
+
 // handleFailedJobLogs gets logs for all failed jobs in a workflow run
 func handleFailedJobLogs(ctx context.Context, client *github.Client, owner, repo string, runID int64, returnContent bool, tailLines int) (*mcp.CallToolResult, error) {
 	// First, get all jobs for the workflow run
@@ -680,11 +684,31 @@ func handleFailedJobLogs(ctx context.Context, client *github.Client, owner, repo
 		return mcp.NewToolResultText(string(r)), nil
 	}
 
-	// Collect logs for all failed jobs
-	var logResults []map[string]any
-	for _, job := range failedJobs {
-		jobResult, resp, err := getJobLogData(ctx, client, owner, repo, job.GetID(), job.GetName(), returnContent, tailLines)
-		if err != nil {
+	// Fetch logs for all failed jobs concurrently (bounded), keeping job order
+	type jobLogOutcome struct {
+		result map[string]any
+		resp   *github.Response
+		err    error
+	}
+	outcomes := make([]jobLogOutcome, len(failedJobs))
+	sem := make(chan struct{}, maxConcurrentJobLogFetches)
+	var wg sync.WaitGroup
+	for i, job := range failedJobs {
+		wg.Add(1)
+		go func(i int, job *github.WorkflowJob) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			jobResult, resp, err := getJobLogData(ctx, client, owner, repo, job.GetID(), job.GetName(), returnContent, tailLines)
+			outcomes[i] = jobLogOutcome{result: jobResult, resp: resp, err: err}
+		}(i, job)
+	}
+	wg.Wait()
+
+	logResults := make([]map[string]any, 0, len(failedJobs))
+	for i, job := range failedJobs {
+		jobResult := outcomes[i].result
+		if err := outcomes[i].err; err != nil {
 			// Continue with other jobs even if one fails
 			jobResult = map[string]any{
 				"job_id":   job.GetID(),
@@ -692,7 +716,7 @@ func handleFailedJobLogs(ctx context.Context, client *github.Client, owner, repo
 				"error":    err.Error(),
 			}
 			// Enable reporting of status codes and error causes
-			_, _ = ghErrors.NewGitHubAPIErrorToCtx(ctx, "failed to get job logs", resp, err) // Explicitly ignore error for graceful handling
+			_, _ = ghErrors.NewGitHubAPIErrorToCtx(ctx, "failed to get job logs", outcomes[i].resp, err) // Explicitly ignore error for graceful handling
 		}
 
 		logResults = append(logResults, jobResult)
