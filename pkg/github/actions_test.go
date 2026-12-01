@@ -1256,10 +1256,13 @@ func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
 		}
 	}
 
-	assert.Greater(t, maxInFlight, int32(1))
-	assert.LessOrEqual(t, maxInFlight, int32(maxConcurrentJobLogFetches))
-	assert.Greater(t, maxDownloads, int32(1))
-	assert.LessOrEqual(t, maxDownloads, int32(maxConcurrentJobLogFetches))
+	mu.Lock()
+	peakLookups, peakDownloads := maxInFlight, maxDownloads
+	mu.Unlock()
+	assert.Greater(t, peakLookups, int32(1))
+	assert.LessOrEqual(t, peakLookups, int32(maxConcurrentJobLogFetches))
+	assert.Greater(t, peakDownloads, int32(1))
+	assert.LessOrEqual(t, peakDownloads, int32(maxConcurrentJobLogFetches))
 }
 
 func Test_DownloadLogContent_CanceledContextAbortsDownload(t *testing.T) {
