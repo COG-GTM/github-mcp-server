@@ -1151,18 +1151,34 @@ func Test_GetJobLogs_WithContentReturnAndTailLines(t *testing.T) {
 }
 
 func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
-	const numJobs = 8
-	var inFlight, maxInFlight int32
+	// Non-sorted IDs so a response sorted by ID would not match API order
+	jobIDs := []int{5, 2, 8, 1, 7, 3, 6, 4}
+	numJobs := len(jobIDs)
+	position := map[int]int{}
+	for pos, id := range jobIDs {
+		position[id] = pos
+	}
+	var inFlight, maxInFlight, downloads, maxDownloads int32
 	var mu sync.Mutex
 
 	logServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		downloads++
+		if downloads > maxDownloads {
+			maxDownloads = downloads
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		downloads--
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("log for " + r.URL.Path))
 	}))
 	defer logServer.Close()
 
 	jobs := make([]*github.WorkflowJob, 0, numJobs+1)
-	for i := 1; i <= numJobs; i++ {
+	for _, i := range jobIDs {
 		jobs = append(jobs, &github.WorkflowJob{
 			ID:         github.Ptr(int64(i)),
 			Name:       github.Ptr(fmt.Sprintf("job-%d", i)),
@@ -1189,7 +1205,7 @@ func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
 				}
 				mu.Unlock()
 				// Later jobs answer first so completion order differs from job order
-				time.Sleep(time.Duration(numJobs-id+1) * 5 * time.Millisecond)
+				time.Sleep(time.Duration(numJobs-position[id]) * 5 * time.Millisecond)
 				mu.Lock()
 				inFlight--
 				mu.Unlock()
@@ -1229,7 +1245,7 @@ func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
 	require.Len(t, logs, numJobs)
 	for i, entry := range logs {
 		e := entry.(map[string]any)
-		id := i + 1
+		id := jobIDs[i]
 		assert.Equal(t, float64(id), e["job_id"])
 		assert.Equal(t, fmt.Sprintf("job-%d", id), e["job_name"])
 		if id == 3 {
@@ -1242,4 +1258,6 @@ func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
 
 	assert.Greater(t, maxInFlight, int32(1))
 	assert.LessOrEqual(t, maxInFlight, int32(maxConcurrentJobLogFetches))
+	assert.Greater(t, maxDownloads, int32(1))
+	assert.LessOrEqual(t, maxDownloads, int32(maxConcurrentJobLogFetches))
 }
