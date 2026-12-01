@@ -3,9 +3,14 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/github/github-mcp-server/pkg/translations"
 	"github.com/google/go-github/v72/github"
@@ -1143,4 +1148,149 @@ func Test_GetJobLogs_WithContentReturnAndTailLines(t *testing.T) {
 	assert.Equal(t, expectedLogContent, response["logs_content"])
 	assert.Equal(t, "Job logs content retrieved successfully", response["message"])
 	assert.NotContains(t, response, "logs_url") // Should not have URL when returning content
+}
+
+func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
+	// Non-sorted IDs so a response sorted by ID would not match API order
+	jobIDs := []int{5, 2, 8, 1, 7, 3, 6, 4}
+	numJobs := len(jobIDs)
+	position := map[int]int{}
+	for pos, id := range jobIDs {
+		position[id] = pos
+	}
+	var inFlight, maxInFlight, downloads, maxDownloads int32
+	var mu sync.Mutex
+
+	logServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		downloads++
+		if downloads > maxDownloads {
+			maxDownloads = downloads
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		downloads--
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("log for " + r.URL.Path))
+	}))
+	defer logServer.Close()
+
+	jobs := make([]*github.WorkflowJob, 0, numJobs+1)
+	for _, i := range jobIDs {
+		jobs = append(jobs, &github.WorkflowJob{
+			ID:         github.Ptr(int64(i)),
+			Name:       github.Ptr(fmt.Sprintf("job-%d", i)),
+			Conclusion: github.Ptr("failure"),
+		})
+	}
+	jobs = append(jobs, &github.WorkflowJob{ID: github.Ptr(int64(99)), Name: github.Ptr("ok"), Conclusion: github.Ptr("success")})
+
+	mockedClient := mock.NewMockedHTTPClient(
+		mock.WithRequestMatch(
+			mock.GetReposActionsRunsJobsByOwnerByRepoByRunId,
+			&github.Jobs{TotalCount: github.Ptr(len(jobs)), Jobs: jobs},
+		),
+		mock.WithRequestMatchHandler(
+			mock.GetReposActionsJobsLogsByOwnerByRepoByJobId,
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				parts := strings.Split(r.URL.Path, "/")
+				id, _ := strconv.Atoi(parts[len(parts)-2])
+
+				mu.Lock()
+				inFlight++
+				if inFlight > maxInFlight {
+					maxInFlight = inFlight
+				}
+				mu.Unlock()
+				// Later jobs answer first so completion order differs from job order
+				time.Sleep(time.Duration(numJobs-position[id]) * 5 * time.Millisecond)
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+
+				if id == 3 {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"message": "boom"}`))
+					return
+				}
+				w.Header().Set("Location", fmt.Sprintf("%s/logs/%d", logServer.URL, id))
+				w.WriteHeader(http.StatusFound)
+			}),
+		),
+	)
+
+	client := github.NewClient(mockedClient)
+	_, handler := GetJobLogs(stubGetClientFn(client), translations.NullTranslationHelper)
+
+	request := createMCPRequest(map[string]any{
+		"owner":          "owner",
+		"repo":           "repo",
+		"run_id":         float64(456),
+		"failed_only":    true,
+		"return_content": true,
+	})
+
+	result, err := handler(context.Background(), request)
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+
+	var response map[string]any
+	require.NoError(t, json.Unmarshal([]byte(getTextResult(t, result).Text), &response))
+	assert.Equal(t, float64(numJobs), response["failed_jobs"])
+
+	logs, ok := response["logs"].([]any)
+	require.True(t, ok)
+	require.Len(t, logs, numJobs)
+	for i, entry := range logs {
+		e := entry.(map[string]any)
+		id := jobIDs[i]
+		assert.Equal(t, float64(id), e["job_id"])
+		assert.Equal(t, fmt.Sprintf("job-%d", id), e["job_name"])
+		if id == 3 {
+			assert.Contains(t, e, "error")
+			assert.NotContains(t, e, "logs_content")
+		} else {
+			assert.Equal(t, fmt.Sprintf("log for /logs/%d", id), e["logs_content"])
+		}
+	}
+
+	mu.Lock()
+	peakLookups, peakDownloads := maxInFlight, maxDownloads
+	mu.Unlock()
+	assert.Greater(t, peakLookups, int32(1))
+	assert.LessOrEqual(t, peakLookups, int32(maxConcurrentJobLogFetches))
+	assert.Greater(t, peakDownloads, int32(1))
+	assert.LessOrEqual(t, peakDownloads, int32(maxConcurrentJobLogFetches))
+}
+
+func Test_DownloadLogContent_CanceledContextAbortsDownload(t *testing.T) {
+	release := make(chan struct{})
+	logServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer logServer.Close()
+	defer close(release) // runs before Close so the blocked handler can return
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := downloadLogContent(ctx, logServer.URL, 10) //nolint:bodyclose // closed inside downloadLogContent
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("download did not stop after context cancellation")
+	}
 }
