@@ -1261,3 +1261,33 @@ func Test_GetJobLogs_FailedOnlyConcurrentKeepsOrder(t *testing.T) {
 	assert.Greater(t, maxDownloads, int32(1))
 	assert.LessOrEqual(t, maxDownloads, int32(maxConcurrentJobLogFetches))
 }
+
+func Test_DownloadLogContent_CanceledContextAbortsDownload(t *testing.T) {
+	release := make(chan struct{})
+	logServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer logServer.Close()
+	defer close(release) // runs before Close so the blocked handler can return
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := downloadLogContent(ctx, logServer.URL, 10) //nolint:bodyclose // closed inside downloadLogContent
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("download did not stop after context cancellation")
+	}
+}
